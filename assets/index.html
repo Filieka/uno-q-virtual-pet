@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>Q寶 — UNO Q 桌面虛擬寵物</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 24px; max-width: 560px; }
+  video { width: 320px; background: #111; border-radius: 12px; }
+  button { margin: 4px; padding: 10px 16px; font-size: 16px; }
+  #level { width: 320px; height: 16px; background: #eee; }
+  #levelBar { height: 100%; width: 0; background: #4caf50; }
+  .warn { background: #fff3cd; border: 1px solid #e0a800; padding: 12px; border-radius: 8px; }
+  .stat { display: inline-block; margin-right: 16px; }
+</style>
+<!--
+  socket.io client：保留 App Lab 加入 WebUI Brick 時在 assets/ 產生的
+  libs/socket.io.min.js（或 scaffold 原本的路徑），不要刪。
+  若你手邊 scaffold 的路徑不同，改下面這行成 scaffold 的寫法。
+-->
+<script src="libs/socket.io.min.js"></script>
+</head>
+<body>
+<h1>Q寶 — UNO Q 桌面虛擬寵物</h1>
+<p>先按「啟動鏡頭與麥克風」並允許授權。鏡頭只做人在/不在判斷，不保存照片。</p>
+<p id="contextWarn" class="warn" hidden></p>
+
+<video id="cam" autoplay playsinline muted></video>
+<div id="level"><div id="levelBar"></div></div>
+<p id="status">尚未啟動</p>
+<p id="motionInfo">動態值：-（啟動鏡頭後顯示，用來校準人在/離開判斷）</p>
+<canvas id="motionCanvas" width="64" height="48" hidden></canvas>
+<p>
+  <span class="stat">狀態：<b id="petState">-</b></span>
+  <span class="stat">飽足：<b id="hunger">-</b></span>
+  <span class="stat">精力：<b id="energy">-</b></span>
+  <span class="stat">親密度：<b id="affection">-</b></span>
+</p>
+
+<div>
+  <button onclick="startMedia()">啟動鏡頭與麥克風</button>
+  <button onclick="sendEvent('present')">我在座位上</button>
+  <button onclick="sendEvent('absent')">我離開了</button>
+</div>
+<div>
+  <button onclick="sendEvent('feed')">餵食</button>
+  <button onclick="sendEvent('play')">陪它玩</button>
+  <button onclick="sendEvent('clap')">拍手</button>
+  <button onclick="sendEvent('sleep')">叫它睡覺</button>
+</div>
+
+<script>
+const socket = (typeof io !== "undefined") ? io("http://" + window.location.host) : null;
+if (!socket) {
+  document.getElementById("status").textContent =
+    "找不到 socket.io client：請保留 App Lab WebUI scaffold 的 libs/socket.io.min.js";
+}
+
+function sendEvent(event) {
+  document.getElementById("status").textContent = "事件：" + event;
+  console.log("pet_event", event);
+  if (socket) socket.emit("pet_event", { event: event });
+}
+
+if (socket) {
+  socket.on("pet_state", (s) => {
+    document.getElementById("petState").textContent = s.message || s.state;
+    document.getElementById("hunger").textContent = s.hunger;
+    document.getElementById("energy").textContent = s.energy;
+    document.getElementById("affection").textContent = s.affection;
+  });
+}
+
+// 關鍵檢查：getUserMedia 只在 secure context 可用（HTTPS 或 localhost）。
+// WebUI 若以 http://<板子>.local:7000 或區網 IP 開啟，Firefox 會直接擋下
+// 鏡頭與麥克風，navigator.mediaDevices 會是 undefined —— 不是程式寫錯。
+// 解法見 README「第一次跑通檢查表」的 Plan B（localhost 轉發）。
+if (!window.isSecureContext || !navigator.mediaDevices) {
+  const warn = document.getElementById("contextWarn");
+  warn.hidden = false;
+  warn.textContent =
+    "目前網址不是 secure context（" + window.location.href + "），" +
+    "瀏覽器會擋下鏡頭與麥克風。按鈕控制仍可先驗證；" +
+    "要開鏡頭請改用 http://localhost:7000（轉發方式見 README）。";
+}
+
+async function startMedia() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    document.getElementById("status").textContent =
+      "此網址無法使用鏡頭/麥克風（非 secure context），請改用 localhost 開啟。";
+    return;
+  }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+    document.getElementById("cam").srcObject = stream;
+    document.getElementById("status").textContent = "鏡頭與麥克風已啟動";
+
+    // 麥克風音量偵測：音量突然變大視為拍手（門檻 35 需實測調整）
+    const ctx = new AudioContext();
+    const source = ctx.createMediaStreamSource(stream);
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 512;
+    source.connect(analyser);
+    const data = new Uint8Array(analyser.frequencyBinCount);
+    let lastClap = 0;
+
+    function loop() {
+      analyser.getByteTimeDomainData(data);
+      let sum = 0;
+      for (const v of data) sum += Math.abs(v - 128);
+      const level = sum / data.length; // 約 0-128
+      document.getElementById("levelBar").style.width = Math.min(100, level * 4) + "%";
+      if (level > 35 && Date.now() - lastClap > 1500) {
+        lastClap = Date.now();
+        sendEvent("clap");
+      }
+      requestAnimationFrame(loop);
+    }
+    loop();
+  } catch (err) {
+    document.getElementById("status").textContent = "啟動失敗：" + err.name + " — " + err.message;
+  }
+  startMotionDetection();
+}
+
+// 鏡頭動態偵測：每 0.5 秒把畫面縮小成 64x48 灰階，和上一張比差異。
+// 動態值 = 明顯改變的像素比例。有人揮手/移動時會衝高，空座位時接近 0。
+// 這是「有沒有人在動」的判斷，不是人臉辨識；坐著完全不動太久會被判離開，
+// 所以門檻和秒數都集中在這裡，方便依實測數字調整。
+const MOTION_PRESENT = 0.03;  // 高於此值判定有人回來
+const MOTION_QUIET = 0.01;    // 低於此值算安靜
+const ABSENT_AFTER_MS = 20000; // 連續安靜 20 秒判定離開
+
+function startMotionDetection() {
+  const video = document.getElementById("cam");
+  const canvas = document.getElementById("motionCanvas");
+  const ctx2d = canvas.getContext("2d", { willReadFrequently: true });
+  const info = document.getElementById("motionInfo");
+  let prev = null;
+  let present = true;
+  let quietSince = null;
+
+  setInterval(() => {
+    if (video.readyState < 2) return;
+    ctx2d.drawImage(video, 0, 0, canvas.width, canvas.height);
+    const pixels = ctx2d.getImageData(0, 0, canvas.width, canvas.height).data;
+    const gray = new Uint8Array(canvas.width * canvas.height);
+    for (let i = 0; i < gray.length; i++) {
+      gray[i] = (pixels[i * 4] + pixels[i * 4 + 1] + pixels[i * 4 + 2]) / 3;
+    }
+    if (prev) {
+      let changed = 0;
+      for (let i = 0; i < gray.length; i++) {
+        if (Math.abs(gray[i] - prev[i]) > 25) changed++;
+      }
+      const score = changed / gray.length;
+      const now = Date.now();
+      if (score > MOTION_PRESENT) {
+        quietSince = null;
+        if (!present) {
+          present = true;
+          sendEvent("present");
+        }
+      } else if (score < MOTION_QUIET) {
+        if (quietSince === null) quietSince = now;
+        if (present && now - quietSince > ABSENT_AFTER_MS) {
+          present = false;
+          sendEvent("absent");
+        }
+      } else {
+        quietSince = null; // 有一點動靜就重置離開計時，避免誤判
+      }
+      const quietSec = quietSince ? Math.floor((now - quietSince) / 1000) : 0;
+      info.textContent =
+        "動態值：" + score.toFixed(3) +
+        "｜判斷：" + (present ? "有人在" : "已離開") +
+        (present && quietSince ? "｜安靜 " + quietSec + " 秒" : "");
+    }
+    prev = gray;
+  }, 500);
+}
+</script>
+</body>
+</html>
